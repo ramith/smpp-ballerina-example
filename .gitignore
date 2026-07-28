@@ -2,6 +2,10 @@
 target/
 generated/
 
+# gradle (mock-smsc)
+build/
+.gradle/
+
 # dependencies
 Dependencies.toml
 
