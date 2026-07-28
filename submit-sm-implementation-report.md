@@ -241,9 +241,18 @@ public type SubmitErrorDetail record {|
 public isolated distinct client class Caller {
     # Submits a short message (`submit_sm`) and waits for `submit_sm_resp`.
     #
-    # + sms - the message to send
+    # + sms - the message to send; errors if it will not fit one PDU (see `submitLong`)
     # + return - the SMSC's `message_id` (correlate DLRs against this), or an `Error`
     remote isolated function submit(OutboundSms sms) returns string|Error;
+
+    # Submits a message too long for one PDU, split into UDH-concatenated parts.
+    #
+    # Separate from `submit` on purpose: the carrier bills each part, so splitting is an
+    # explicit choice rather than a silent multiplier on cost.
+    #
+    # + sms - the message to send
+    # + return - one `message_id` per part, in order, or an `Error`
+    remote isolated function submitLong(OutboundSms sms) returns string[]|Error;
 }
 ```
 
@@ -275,6 +284,7 @@ Deliberate choices worth defending or overturning:
 | 4 | `smpp/native/.../NativeCaller.java` *(new)* | `submit(BObject caller, BMap<BString,Object> sms)`. Reads the session, encodes, calls `submitShortMessage`, maps exceptions, returns the message id as `BString`. |
 | 5 | `smpp/native/.../Dispatcher.java` | In `attach` (`:216`), inspect `method.getParameters().length` and record the arity per method. At the two `callMethod` sites (`~607`, `~628`), pass `caller, sms` for the 2-arity form and `sms` for 1-arity. |
 | 6 | `smpp/native/.../NativeListener.java` | Construct one `Caller` BObject at `initListener` (or first attach), hand it to the `Dispatcher`. Store under a new native-data key, e.g. `smpp.caller`. |
+| 6b | `caller.bal` + `NativeCaller.java` | `submitLong` — split via `LongSMS.splitMessage8Bit`, submit each part in order, return the ids. Kept a separate method so per-part billing is never silent. |
 | 7 | `smpp/ballerina/Module.md`, `Package.md` | Add the `## Known limitations` section from §11, and drop the "receive-only" framing. Part of Phase 1, not a follow-up — it is how the deferred work stays visible. |
 | 8 | doc comments on `submit`, `OutboundSms.shortMessage`, `Encoding`, `maxConcurrentDispatch` | The per-construct half of §11, so each limitation surfaces in the IDE where it bites. |
 | 9 | GitHub issues | One per §11 item, referenced by number from the doc text. |
@@ -315,10 +325,11 @@ No encoder in jsmpp (§1). The escape-table characters are where implementations
 `€ [ ] { } \ ~ | ^` each occupy **two** septets. Get it wrong and subscribers see mojibake,
 or the message silently truncates.
 
-**Decided (§10.2):** Phase 1 ships `LATIN1` and `UCS2` only — both are `String.getBytes` with
-the right charset — and `LATIN1` is the default. `GSM7` is a focused follow-up with its own
-test vectors; `gsm7_test.bal` already exists as a home for them. This keeps codec bugs and
-plumbing bugs from landing in the same change. Document the gap per §11.1.
+**Decided (§10.2) — and closed, not deferred.** Sending is `LATIN1` and `UCS2` only, both
+`String.getBytes` with the right charset, `LATIN1` default. A packed-septet encoder fails the
+owner's second rule and was already ruled out as Sprint 7 **F3**; that ruling now extends to
+sending. Do not write one. Document the gap loudly per §11.1 — an SMSC that mandates
+`data_coding 0x00` is simply unsupported.
 
 ### 6.3 Long messages
 
@@ -326,14 +337,14 @@ A single `submit_sm` carries 140 octets — 160 GSM-7 septets, or 70 UCS-2 chara
 that you need UDH concatenation (`LongSMS.splitMessage8Bit`, 8-bit only) or the
 `message_payload` TLV.
 
-**Decided (§10.1):** `submit` **rejects** oversize input with a clear error and returns a
-single `string` message id. Splitting arrives later as a separate method returning `string[]`
-— additive, so `returns string|Error` never has to change. Raise the error *before* anything
-goes on the wire, so a rejected message is never partially sent.
+**Decided (§10.1):** both methods ship in Sprint 8. `submit` **rejects** oversize input with a
+clear error and returns a single `string`; `submitLong` splits via `LongSMS.splitMessage8Bit`
+and returns `string[]`, one id per part. Raise the rejection *before* anything goes on the
+wire, so a rejected message is never partially sent — there is a test for exactly that.
 
-This also keeps the connector symmetrical: it already declines to *reassemble* inbound
-concatenated messages and documents `udhi` in `Sms.properties`. Document the two gaps
-together (§11.2) — a user reading about one wants the other.
+Splitting passes the owner's two rules because jsmpp supports it; inbound *reassembly* was
+dropped as Sprint 7 **F1** because jsmpp does not. Same test, opposite answer — document the
+two together (§11.2) so the asymmetry reads as a consequence rather than an oversight.
 
 ### 6.4 Throttling
 
@@ -462,16 +473,39 @@ Settled 2026-07-29 by the package owner. Implement to these; reopen only with a 
 
 | # | Question | Decision | Consequence |
 |---|---|---|---|
-| 1 | Long messages: split or reject? | **Reject.** `submit` returns a single `string` message id and errors on oversize input. | Splitting arrives later as a *separate method* — additive, not breaking. §11.2 |
-| 2 | Wait for the GSM 7-bit encoder? | **No.** Ship `LATIN1` + `UCS2`; default `LATIN1`. | The encoder is a focused follow-up with its own tests. §11.1 |
+| 1 | Long messages: split or reject? | **Both, same sprint.** `submit` returns a single `string` and rejects oversize; `submitLong` returns `string[]`. | Multipart stays an explicit call, so per-part billing is never silent. §11.2 |
+| 2 | Wait for the GSM 7-bit encoder? | **No — and now closed, not deferred.** Ship `LATIN1` + `UCS2`; default `LATIN1`. | A packed-septet encoder fails the owner's two rules. §11.1 |
 | 3 | Rate limiting in the connector? | **No.** Report throttling clearly and let the caller pace. | A limiter can be added later without breaking anyone. §11.3 |
 | 4 | Structured error detail? | **Yes.** `commandStatus`, `commandStatusName`, `retriable`. | See `SubmitErrorDetail` in §4 and the table in §7. |
 | 5 | Sending during a rebind? | **Fail fast** with a distinguishable error. | Caller decides whether to queue or retry. §11.4 |
 | 6 | TON/NPI as numbers or names? | **Names**, as string-singleton unions (not `enum` — see §4). | Inbound stays numeric for now. §11.5 |
 
-Decisions 1, 2, 3 and 5 each trade completeness for shipping sooner. That is the right call
-for a 1.1.0, **provided the gaps are visible to users rather than discovered at runtime** —
-which is what §11 is for.
+Decisions 2, 3 and 5 each trade completeness for shipping sooner. That is the right call for
+a 1.1.0, **provided the gaps are visible to users rather than discovered at runtime** — which
+is what §11 is for.
+
+### The owner's two rules
+
+Sprint 7 of `docs/sprint-plan.md` established a governing principle that outranks anything in
+this report:
+
+> The connector must not do anything jsmpp doesn't / can't do — jsmpp is mature, widely used,
+> and authoritative. The connector stays a faithful thin wrapper.
+
+Operationally: **do it only if it is in the SMPP spec AND supported by jsmpp.** Judged against
+that,
+
+- **`submit_sm` passes both** — SMPP v3.4 §4.4, and `SMPPSession.submitShortMessage`. The
+  feature is legitimate.
+- **Outbound splitting passes both** — jsmpp has `LongSMS.splitMessage8Bit`. Note this is the
+  mirror of Sprint 7's **F1**, where inbound UDH *reassembly* was dropped precisely because
+  jsmpp does *not* support it. Same test, opposite answer.
+- **GSM 7-bit encoding fails the second rule** — no packed-septet codec in jsmpp. Already
+  ruled out as Sprint 7 **F3** and in Sprint 5. Confirmed to extend to sending. §11.1.
+- **Rate limiting fails both** — not an ESME obligation in the spec, not a jsmpp feature.
+
+The execution plan derived from this report is `sprint-8-outbound-sms.md`, formatted as a
+drop-in section for `docs/sprint-plan.md`.
 
 ---
 
@@ -504,38 +538,48 @@ some will transcode it, and some carriers bill it as a non-default alphabet. Non
 scripts must use `UCS2`, which cuts capacity from 160 to 70 characters and so costs more per
 message.
 
-**Why deferred.** jsmpp 3.0.2 ships no GSM 03.38 encoder (verified — §1). It has to be
-written, including the escape table (`€ [ ] { } \ ~ | ^`, two septets each) and septet
-packing.
+**Status: closed, not deferred.** jsmpp 3.0.2 ships no GSM 03.38 encoder (verified — §1), so
+writing one fails the owner's second rule. This has now been ruled out three times: Sprint 5
+("packed 7-bit is out of scope"), Sprint 7 **F3** ("not in jsmpp core"), and this sprint,
+which confirms the ruling extends from receiving to sending.
 
-**To fix.** Write the inverse of `decodeGsm0338Unpacked`, add `GSM7` to `Encoding`, make it
-the default. Adding an enum member and changing a default is a minor-version change.
+**This is a real interop risk, not a cosmetic gap.** An SMSC that mandates `data_coding 0x00`
+cannot be submitted to at all. Say so where an evaluator will see it — the top of the
+limitations section, not a footnote.
+
+**If it is ever reopened** (a carrier forces it), the work is the inverse of
+`decodeGsm0338Unpacked` *plus* septet packing, which the existing decoder does not do — the
+escape-table characters (`€ [ ] { } \ ~ | ^`, two septets each) are where implementations go
+wrong. Sized in the backlog at 2–4 days so the cost is discoverable.
 
 **Suggested doc wording:**
 > Outbound messages are encoded as Latin-1 (`data_coding 0x03`) or UCS-2 (`0x08`). The GSM
-> 7-bit default alphabet (`0x00`) is **not yet supported for sending**, though it is
-> supported for receiving. If your SMSC requires 7-bit, this connector cannot yet submit to
-> it. Tracked in #NNN.
+> 7-bit default alphabet (`0x00`) is **not supported for sending** — jsmpp provides no
+> packed-septet encoder, and this connector deliberately adds no protocol logic jsmpp lacks.
+> Receiving GSM-7 *is* supported, via the opt-in `decodeGsm7` setting. **If your SMSC only
+> accepts `data_coding 0x00`, this connector cannot submit to it.** Tracked in #NNN.
 
-### 11.2 No multi-part (concatenated) messages
+### 11.2 `submit` rejects oversize input — multipart is an explicit call
 
-**What.** `submit` rejects anything that will not fit one PDU — 140 octets, so 140 Latin-1
-characters or 70 UCS-2 characters.
+**What.** `submit` handles one PDU only — 140 octets, so 140 Latin-1 characters or 70 UCS-2
+characters — and errors on anything longer. `submitLong` sends multipart and returns one
+message id per part. Both ship in Sprint 8.
 
-**Why it matters.** Real replies overflow easily. The balance-enquiry example's own reply
+**Why two methods rather than silent splitting.** Each part is billed separately, so an
+auto-splitting `submit` means silent multiple billing. Real replies overflow easily: the
+balance-enquiry example's reply
 (`"MTC: Airtime N$47.50. 1.5 GB data, 12 SMS left, valid to 2026-08-11. Recharge at *131#."`)
-is 87 characters — comfortable, but add a second bundle line and it isn't. Users must split
-messages themselves and call `submit` per part.
-
-**Why deferred.** Splitting returns *several* message ids, which changes the return type.
-Deferring keeps `returns string|Error` clean for the common case.
-
-**To fix.** Add a separate method (e.g. `submitLong`) returning `string[]`, using
-`LongSMS.splitMessage8Bit` for UDH concatenation or the `message_payload` TLV. A new method
-is additive — this is precisely why decision 1 went this way.
+is 87 characters — comfortable, but add one bundle line and it isn't. Making the caller opt
+in keeps the cost visible.
 
 **Doc note:** state the exact limit per encoding, and that the error is raised *before*
-anything is sent, so no partial message goes out.
+anything reaches the wire, so a rejected message is never partially sent. There is a test
+asserting exactly that.
+
+**Symmetry worth documenting.** The connector does not *reassemble* inbound concatenated
+messages — Sprint 7 dropped that as **F1**, because jsmpp does not support it. Outbound
+splitting it does support (`LongSMS.splitMessage8Bit`), hence the asymmetry. Document the two
+together so it reads as a jsmpp-support consequence rather than an oversight.
 
 > Note the symmetry with an existing limitation: the connector does not *reassemble* inbound
 > concatenated messages either (it exposes `udhi` in `Sms.properties` and leaves it to you).
