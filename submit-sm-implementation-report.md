@@ -210,8 +210,13 @@ public type OutboundSms record {|
     string destAddr;
     # Sender address; defaults to `ConnectionConfig.sourceAddr` when omitted.
     string sourceAddr?;
-    # The message text. Must fit a single SMS — see §11.2.
+    # The message text. Any length; see `allowSplit`.
     string shortMessage;
+    # Permit splitting into UDH-concatenated parts when the text will not fit one PDU.
+    # Off by default because the carrier bills each part separately — a message that
+    # silently becomes three costs three times as much. Left off, an oversize message is
+    # an error you can see rather than a bill you cannot. See §11.2.
+    boolean allowSplit = false;
     # Ask the SMSC for a delivery receipt. The DLR arrives later on `onDeliverSm`
     # with `deliveryReceipt == true` and `receipt.id` matching the returned message id.
     boolean requestDeliveryReceipt = false;
@@ -241,18 +246,10 @@ public type SubmitErrorDetail record {|
 public isolated distinct client class Caller {
     # Submits a short message (`submit_sm`) and waits for `submit_sm_resp`.
     #
-    # + sms - the message to send; errors if it will not fit one PDU (see `submitLong`)
-    # + return - the SMSC's `message_id` (correlate DLRs against this), or an `Error`
-    remote isolated function submit(OutboundSms sms) returns string|Error;
-
-    # Submits a message too long for one PDU, split into UDH-concatenated parts.
-    #
-    # Separate from `submit` on purpose: the carrier bills each part, so splitting is an
-    # explicit choice rather than a silent multiplier on cost.
-    #
-    # + sms - the message to send
-    # + return - one `message_id` per part, in order, or an `Error`
-    remote isolated function submitLong(OutboundSms sms) returns string[]|Error;
+    # + sms - the message to send; errors if it needs splitting and `allowSplit` is false
+    # + return - one `message_id` per part, in order — a single-element array for a message
+    #   that fits one PDU. Correlate delivery receipts against these. Or an `Error`.
+    remote isolated function submit(OutboundSms sms) returns string[]|Error;
 }
 ```
 
@@ -284,7 +281,7 @@ Deliberate choices worth defending or overturning:
 | 4 | `smpp/native/.../NativeCaller.java` *(new)* | `submit(BObject caller, BMap<BString,Object> sms)`. Reads the session, encodes, calls `submitShortMessage`, maps exceptions, returns the message id as `BString`. |
 | 5 | `smpp/native/.../Dispatcher.java` | In `attach` (`:216`), inspect `method.getParameters().length` and record the arity per method. At the two `callMethod` sites (`~607`, `~628`), pass `caller, sms` for the 2-arity form and `sms` for 1-arity. |
 | 6 | `smpp/native/.../NativeListener.java` | Construct one `Caller` BObject at `initListener` (or first attach), hand it to the `Dispatcher`. Store under a new native-data key, e.g. `smpp.caller`. |
-| 6b | `caller.bal` + `NativeCaller.java` | `submitLong` — split via `LongSMS.splitMessage8Bit`, submit each part in order, return the ids. Kept a separate method so per-part billing is never silent. |
+| 6b | `caller.bal` + `NativeCaller.java` | Splitting inside `submit`, gated on `OutboundSms.allowSplit` (default `false`): over one PDU with the flag off is an error raised before anything reaches the wire; with it on, split via `LongSMS.splitMessage8Bit` and submit each part in order. One method, so a caller whose message length varies never has to measure and branch. |
 | 7 | `smpp/ballerina/Module.md`, `Package.md` | Add the `## Known limitations` section from §11, and drop the "receive-only" framing. Part of Phase 1, not a follow-up — it is how the deferred work stays visible. |
 | 8 | doc comments on `submit`, `OutboundSms.shortMessage`, `Encoding`, `maxConcurrentDispatch` | The per-construct half of §11, so each limitation surfaces in the IDE where it bites. |
 | 9 | GitHub issues | One per §11 item, referenced by number from the doc text. |
@@ -337,10 +334,15 @@ A single `submit_sm` carries 140 octets — 160 GSM-7 septets, or 70 UCS-2 chara
 that you need UDH concatenation (`LongSMS.splitMessage8Bit`, 8-bit only) or the
 `message_payload` TLV.
 
-**Decided (§10.1):** both methods ship in Sprint 8. `submit` **rejects** oversize input with a
-clear error and returns a single `string`; `submitLong` splits via `LongSMS.splitMessage8Bit`
-and returns `string[]`, one id per part. Raise the rejection *before* anything goes on the
-wire, so a rejected message is never partially sent — there is a test for exactly that.
+**Decided (§10.1):** one `submit`, returning `string[]` (one id per part), with splitting
+gated on `OutboundSms.allowSplit` — default `false`. Over one PDU with the flag off is an
+error raised *before* anything goes on the wire, so a rejected message is never partially
+sent; there is a test for exactly that. With the flag on, split via
+`LongSMS.splitMessage8Bit`.
+
+A single method matters more than it first appears: message length is often dynamic (the
+balance-enquiry reply's length depends on the balances), so a two-method API would force the
+caller to measure the text and branch at every call site.
 
 Splitting passes the owner's two rules because jsmpp supports it; inbound *reassembly* was
 dropped as Sprint 7 **F1** because jsmpp does not. Same test, opposite answer — document the
@@ -473,7 +475,7 @@ Settled 2026-07-29 by the package owner. Implement to these; reopen only with a 
 
 | # | Question | Decision | Consequence |
 |---|---|---|---|
-| 1 | Long messages: split or reject? | **Both, same sprint.** `submit` returns a single `string` and rejects oversize; `submitLong` returns `string[]`. | Multipart stays an explicit call, so per-part billing is never silent. §11.2 |
+| 1 | Long messages: split or reject? | **One `submit` returning `string[]`, splitting gated on `allowSplit` (default `false`).** | Billing stays explicit, and a caller with variable-length text never has to measure and branch. §11.2 |
 | 2 | Wait for the GSM 7-bit encoder? | **No — and now closed, not deferred.** Ship `LATIN1` + `UCS2`; default `LATIN1`. | A packed-septet encoder fails the owner's two rules. §11.1 |
 | 3 | Rate limiting in the connector? | **No.** Report throttling clearly and let the caller pace. | A limiter can be added later without breaking anyone. §11.3 |
 | 4 | Structured error detail? | **Yes.** `commandStatus`, `commandStatusName`, `retriable`. | See `SubmitErrorDetail` in §4 and the table in §7. |
@@ -559,18 +561,22 @@ wrong. Sized in the backlog at 2–4 days so the cost is discoverable.
 > Receiving GSM-7 *is* supported, via the opt-in `decodeGsm7` setting. **If your SMSC only
 > accepts `data_coding 0x00`, this connector cannot submit to it.** Tracked in #NNN.
 
-### 11.2 `submit` rejects oversize input — multipart is an explicit call
+### 11.2 Splitting is opt-in, not automatic
 
-**What.** `submit` handles one PDU only — 140 octets, so 140 Latin-1 characters or 70 UCS-2
-characters — and errors on anything longer. `submitLong` sends multipart and returns one
-message id per part. Both ship in Sprint 8.
+**What.** One PDU carries 140 octets — 140 Latin-1 characters or 70 UCS-2. Longer text is an
+error unless `OutboundSms.allowSplit` is set, in which case `submit` sends UDH-concatenated
+parts and returns one message id per part.
 
-**Why two methods rather than silent splitting.** Each part is billed separately, so an
-auto-splitting `submit` means silent multiple billing. Real replies overflow easily: the
-balance-enquiry example's reply
+**Why opt-in rather than automatic.** Each part is billed separately, so silent splitting is
+a silent multiplier on cost. Real replies overflow easily: the balance-enquiry example's reply
 (`"MTC: Airtime N$47.50. 1.5 GB data, 12 SMS left, valid to 2026-08-11. Recharge at *131#."`)
-is 87 characters — comfortable, but add one bundle line and it isn't. Making the caller opt
-in keeps the cost visible.
+is 87 characters — comfortable, but add one bundle line and it isn't. The flag puts the
+decision in the code, at the call site, where a reviewer can see it.
+
+**Why one method rather than `submit` + `submitLong`.** Message length is frequently dynamic
+— that same reply's length depends on the balances — so a two-method API would make callers
+measure the text and branch before every send. The flag is set once per call site and covers
+any length.
 
 **Doc note:** state the exact limit per encoding, and that the error is raised *before*
 anything reaches the wire, so a rejected message is never partially sent. There is a test
