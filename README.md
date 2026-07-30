@@ -3,6 +3,50 @@
 An end-to-end example of the [`ramith/smpp`](https://central.ballerina.io/ramith/smpp/1.1.1)
 Ballerina connector: a **self-service short code** for a Namibian mobile operator.
 
+## The business scenario
+
+**The operator:** a mobile network in Namibia with a largely **prepaid** subscriber base
+— the norm across much of Africa, where most customers top up small amounts often rather
+than pay a monthly bill. Those customers need to check their airtime constantly, because
+running out mid-call is a real and frequent event.
+
+**The problem with the obvious answers.** An app is out: it needs a smartphone, a data
+bundle, and a download — and a subscriber checking whether they have any credit left
+very often has no data to spend finding out. A call to the contact centre works, but a
+balance enquiry is the single highest-volume reason people call, and each one costs the
+operator an agent's time for a question a machine can answer in a second.
+
+**The answer is SMS**, and specifically a **short code** — a memorable 4-digit number
+like `1200` instead of a full MSISDN. SMS works on every handset ever sold, needs no
+data, and costs the operator a fraction of a cent. The subscriber texts `BAL` to `1200`
+and gets their balance back seconds later. In Namibia the reply also has to speak both
+working languages, so `SALDO` (Afrikaans) is accepted alongside `BAL` and `BALANCE`.
+
+**Why this needs SMPP, not an SMS API.** A business sending occasional notifications
+buys them from an aggregator over HTTP. An operator running its own short code sits on
+the other side of that trade: it connects **directly to its own SMSC** (Short Message
+Service Centre — the network element that stores and forwards every SMS) using **SMPP**,
+the protocol carriers actually speak. The service authenticates as an **ESME** (External
+Short Messaging Entity), holds a long-lived TCP session, and messages flow in both
+directions over it. That is what this example is: the ESME side of a carrier-grade
+short code.
+
+**What the money and the risk look like.** Three details in the code exist because of
+business realities rather than protocol ones:
+
+| Business reality | How the code reflects it |
+|---|---|
+| The operator pays per SMS part; a reply over 160 characters is billed as two | Replies are composed to fit one part, and an over-length reply is flagged loudly |
+| A subscriber must never be told the wrong balance, and must never be charged twice for one answer | A billing outage NACKs the enquiry so the SMSC redelivers it later, rather than replying with a guess; and the reply path is written so a retry can't silently duplicate a message |
+| Short codes are shared between campaigns — marketing, competitions, support all use `1200` | An unrecognised keyword is ignored quietly, not treated as an error |
+
+**The actors, in one line each:** the *subscriber* texts a keyword; the *SMSC* is the
+carrier's message switch; this *Ballerina short code* is the business logic; the
+*billing system* owns the actual balances and is reached over a plain REST API, because
+that is what those systems expose internally.
+
+## How it works
+
 A subscriber texts `BAL` to short code **1200**. The Ballerina service binds to the
 operator's SMSC over SMPP v3.4, receives the message, calls the operator's **billing
 REST API**, and sends the answer straight back to the handset — over the same SMPP
@@ -29,21 +73,78 @@ A bundled **mock SMSC** plays the carrier side and a **stand-in billing API** pl
 back end, so the whole thing runs on your laptop with no carrier account and nothing to
 sign up for.
 
-## Prerequisites
+## Run it — from an empty laptop
 
-- **Ballerina** Swan Lake 2201.13.x — check with `bal version`
-- **Java 17+** — only to run the mock SMSC
+Nothing to sign up for and no carrier account. Four steps, about five minutes, most of
+it downloads.
 
-## Run it
+### Step 1 — Install Java 17 or newer
+
+Only the mock SMSC needs it (Ballerina ships with its own Java runtime).
+
+Check whether you already have it:
+
+```bash
+java -version
+```
+
+If that prints `17` or higher, skip ahead. Otherwise install a JDK from
+[adoptium.net](https://adoptium.net/) — pick **Temurin 17** or newer for your operating
+system and run the installer.
+
+### Step 2 — Install Ballerina
+
+Go to [ballerina.io/downloads](https://ballerina.io/downloads/) and run the installer
+for your platform (`.pkg` on macOS, `.deb`/`.rpm` on Linux, `.msi` on Windows). Then
+open a **new** terminal and check it:
+
+```bash
+bal version
+```
+
+You want **Swan Lake 2201.13.x or newer**:
+
+```
+Ballerina 2201.13.4 (Swan Lake Update 13)
+```
+
+<details>
+<summary>Already have an older Ballerina?</summary>
+
+Ballerina can hold several versions side by side. Pull and select a suitable one:
+
+```bash
+bal dist pull 2201.13.4
+bal dist use  2201.13.4
+```
+
+</details>
+
+### Step 3 — Get this example
+
+```bash
+git clone -b add-balance-enquiry-example \
+    https://github.com/ramith/smpp-ballerina-example.git
+cd smpp-ballerina-example
+```
+
+(The example currently lives on that branch rather than on `main`.)
+
+### Step 4 — Run it
 
 ```bash
 ./run.sh
 ```
 
-That starts the mock SMSC, waits for it to listen, then starts the service. `Ctrl-C`
-stops both.
+That is the whole thing. The script starts the mock SMSC, waits until it is listening,
+then starts the short code — which also starts the stand-in billing API inside the same
+process. The first run takes a minute or two while Gradle and Ballerina download their
+dependencies; later runs start in seconds.
 
-To watch both sides separately, use two terminals instead:
+Press **`Ctrl-C`** to stop both.
+
+<details>
+<summary>Prefer two terminals, so each side has its own window?</summary>
 
 ```bash
 # terminal 1 — the carrier side
@@ -52,6 +153,12 @@ cd mock-smsc && ./gradlew run --args="steady 2775"
 # terminal 2 — the short code + billing API
 cd balance_enquiry && bal run
 ```
+
+Start terminal 1 first and wait for `listening on port 2775`.
+
+</details>
+
+### What you'll see
 
 Every 3 seconds the mock SMSC pushes the next message in its scripted stream, so within
 20 seconds you see every branch of the flow. Both sides are interleaved in the one
@@ -75,6 +182,16 @@ Follow one `messageId` through it: the SMSC returns `1000` on the `submit_sm_res
 the delivery receipt that arrives moments later carries that same `1000` in its
 `receipted_message_id` field — which is what `sms.receiptedMessageId` surfaces and the
 only correlation key SMPP guarantees.
+
+### If something goes wrong
+
+| What you see | What it means |
+|---|---|
+| `bal: command not found` | The installer finished but this terminal predates it — open a new terminal, or log out and back in. |
+| `Address already in use` on 2775 | Something else holds the SMPP port. Stop it, or run the mock on another port (`./gradlew run --args="steady 2776"`) and start the service with `bal run -- -Cport=2776`. |
+| `Address already in use` on 8080 | The stand-in billing API's port is taken. Free it, or point the service elsewhere with `-CbillingApiUrl=...`. |
+| The service logs `SMSC session error` on a loop | The mock SMSC is not up. Start it first — `run.sh` handles this for you. |
+| `unsupported distribution version` | Your Ballerina is older than 2201.13. See the expander in step 2. |
 
 ## Layout
 
