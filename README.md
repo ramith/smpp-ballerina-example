@@ -1,19 +1,29 @@
 # SMS balance enquiry with `ramith/smpp`
 
-An end-to-end example of the [`ramith/smpp`](https://central.ballerina.io/ramith/smpp/1.0.1)
+An end-to-end example of the [`ramith/smpp`](https://central.ballerina.io/ramith/smpp/1.1.1)
 Ballerina connector: a **self-service short code** for a Namibian mobile operator.
 
 A subscriber texts `BAL` to short code **1200**. The Ballerina service binds to the
 operator's SMSC over SMPP v3.4, receives the message, calls the operator's **billing
-REST API**, and composes the reply SMS:
+REST API**, and sends the answer straight back to the handset — over the same SMPP
+session, with no gateway and no second connection:
 
 ```
-+264811234567 --"BAL"--> [ SMSC ] --deliver_sm--> [ Ballerina short code ] --POST /billing/balance--> [ billing API ]
-                                                            |                                              |
-                                                            +<------------- balance JSON ------------------+
-                                                            v
-                              "MTC: Airtime N$47.50. 1.5 GB data, 12 SMS left, valid to 2026-08-11."
+                          (1) deliver_sm                    (2) POST /billing/balance
++264811234567 --"BAL"--> [ SMSC ] --------------> [ Ballerina short code ] --------------> [ billing API ]
+      ^                     ^                              |         ^                            |
+      |                     |     (3) submit_sm            |         +------ balance JSON --------+
+      |                     +<-----------------------------+
+      |                     |     "MTC: Airtime N$47.50. 1.5 GB data, 12 SMS left..."
+      +<--------------------+
+        (4) the reply,       \
+            and a delivery    +--> (5) deliver_sm carrying the delivery receipt for (3),
+            receipt comes          correlated by the message id the SMSC returned
+            back to the service
 ```
+
+Step 3 is what a `smpp:Caller` parameter buys you: the service declares one on its
+handler and the connector hands it a sender bound to that same session.
 
 A bundled **mock SMSC** plays the carrier side and a **stand-in billing API** plays the
 back end, so the whole thing runs on your laptop with no carrier account and nothing to
@@ -44,19 +54,27 @@ cd balance_enquiry && bal run
 ```
 
 Every 3 seconds the mock SMSC pushes the next message in its scripted stream, so within
-20 seconds you see every branch of the flow:
+20 seconds you see every branch of the flow. Both sides are interleaved in the one
+terminal — `[mock-smsc]` lines are the carrier, the rest is the service:
 
 ```
-level=INFO message="balance enquiry received" requestId="98c2a594-…" subscriber="+264811234567" keyword="BAL"
-level=INFO message="billing API: balance lookup" requestId="98c2a594-…" msisdn="+264811234567" channel="SMS"
-level=INFO message="reply SMS ready to send" to="+264811234567" length=87 text="MTC: Airtime N$47.50. 1.5 GB data, 12 SMS left, valid to 2026-08-11. Recharge at *131#."
-level=INFO message="reply SMS ready to send" to="+264812345678" length=85 text="MTC: Postpaid balance N$612.35 due 2026-08-31. 20 GB data, 250 SMS left this cycle."
-level=INFO message="reply SMS ready to send" to="+264814567890" length=84 text="MTC: Airtime N$3.20. 85 MB data, 0 SMS left, valid to 2026-08-02. Recharge at *131#."
+[mock-smsc] -> MO       'BAL' from +264811234567  (MTC prepaid subscriber)
+level=INFO message="balance enquiry received" requestId="dd2edde2-…" subscriber="+264811234567" keyword="BAL"
+level=INFO message="billing API: balance lookup" requestId="dd2edde2-…" msisdn="+264811234567" channel="SMS"
+level=INFO message="reply sent" requestId="dd2edde2-…" to="+264811234567" messageId="1000" length=87 text="MTC: Airtime N$47.50. 1.5 GB data, 12 SMS left, valid to 2026-08-11. Recharge at *131#."
+[mock-smsc] <- REPLY    id=1000 to +264811234567: "MTC: Airtime N$47.50. 1.5 GB data, 12 SMS left, valid to 2026-08-11. Recharge at *131#."
+[mock-smsc] -> DLR      id=1000 stat:DELIVRD to +264811234567
+level=INFO message="reply delivery receipt" subscriber="+264811234567" status="DELIVRD" messageId="1000"
+...
 level=WARN message="billing API rejected the enquiry" subscriber="+264855551234" status=404 body={"msisdn":"+264855551234","message":"no billing account for +264855551234"}
-level=INFO message="reply SMS ready to send" to="+264855551234" length=83 text="MTC: we could not find an account for this number. Please contact support on 12100."
+level=INFO message="reply sent" requestId="c044d834-…" to="+264855551234" messageId="1003" length=83 text="MTC: we could not find an account for this number. Please contact support on 12100."
 level=INFO message="ignoring unrecognised keyword" keyword="HELP" subscriber="+264811234567"
-level=INFO message="reply delivery receipt" subscriber="+264811234567" status="DELIVRD" messageId="0123456789"
 ```
+
+Follow one `messageId` through it: the SMSC returns `1000` on the `submit_sm_resp`, and
+the delivery receipt that arrives moments later carries that same `1000` in its
+`receipted_message_id` field — which is what `sms.receiptedMessageId` surfaces and the
+only correlation key SMPP guarantees.
 
 ## Layout
 
@@ -77,7 +95,11 @@ example is exercised on each cycle:
 | `saldo` | `+264814567890` (MTC prepaid) | Keyword normalisation — `saldo` is the Afrikaans term, and case is irrelevant. |
 | `BAL` | `+264855551234` (TN Mobile) | The billing API returns **404**. A *permanent* failure: reply with an apology, and acknowledge the message. |
 | `HELP` | `+264811234567` | A keyword this short code does not own — ignored without calling the API. |
-| *(delivery receipt)* | — | A DLR for a reply sent earlier, correlated by `messageId`. |
+
+Delivery receipts are no longer scripted: because every reply asks for one
+(`registeredDelivery`), the mock pushes a DLR back for each `submit_sm` it accepts,
+carrying the same message id it returned. So the receipt you see always belongs to a
+message this service really sent.
 
 ## Sample payloads
 
@@ -175,9 +197,32 @@ set `billingApiUrl`. The only contract that matters is the one in
 
 ## A note on sending
 
-`ramith/smpp` is a **receive-only trigger** — it binds as an SMPP receiver/transceiver and
-dispatches inbound PDUs, but has no `submit_sm`/transmit API. So the example composes the
-reply SMS and logs it rather than sending it. In production, `reply()` in
-[sms_listener.bal](balance_enquiry/sms_listener.bal) is where you would hand the text to
-your sending path — an SMS gateway REST API, a transmitter session, or a queue that a
-sender drains.
+Replies go out over the **same session** the enquiry arrived on. The handler declares a
+second parameter:
+
+```ballerina
+remote function onDeliverSm(smpp:Sms sms, smpp:Caller caller) returns error? {
+    smpp:SubmitResult r = check caller->submit({
+        destAddr: "264811234567",
+        shortMessage: "MTC: Airtime N$47.50.",
+        registeredDelivery: smpp:ON_SUCCESS_OR_FAILURE
+    });
+}
+```
+
+Three things that matter in practice, all visible in
+[sms_listener.bal](balance_enquiry/sms_listener.bal):
+
+- **It needs `bindType: smpp:TRANSCEIVER`.** A receiver bind cannot transmit; `submit`
+  on one fails immediately with an error naming the fix.
+- **Addresses change form.** SMPP carries international addresses *without* the leading
+  `+` — the type-of-number field means "international" — so the service converts to
+  E.164 for the REST API and back again for the reply.
+- **A failed reply is not a failed enquiry.** `reply()` logs the failure rather than
+  returning it, because NACKing would make the SMSC redeliver the *enquiry* and ask
+  billing the same question again. `ErrorDetail.possiblySubmitted` is what tells you
+  whether re-sending could duplicate the SMS, and `LINK_ABANDONED` means this listener
+  will not recover at all.
+
+This needs `ramith/smpp` **1.1.0 or newer**; before that the connector was receive-only
+and the reply had to go out through a separate gateway.
