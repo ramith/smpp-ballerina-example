@@ -164,6 +164,19 @@ only correlation key SMPP guarantees.
 | [balance_enquiry/](balance_enquiry/) | The example — a Ballerina service package. The SMPP listener lives in [sms_listener.bal](balance_enquiry/sms_listener.bal), the stand-in billing API in [billing_api.bal](balance_enquiry/billing_api.bal), the payload contract in [types.bal](balance_enquiry/types.bal). |
 | [mock-smsc/](mock-smsc/) | A small [jsmpp](https://jsmpp.org/)-based mock SMSC (a standalone Gradle app) that plays the carrier. See [its README](mock-smsc/README.md). |
 
+## WSO2 Integrator view
+
+If you prefer to inspect the example visually, WSO2 Integrator shows both the overall
+service layout and the `onDeliverSm` flow in its design view.
+
+**Service overview**
+
+![WSO2 Integrator service overview](docs/images/service-view.png)
+
+**`onDeliverSm` flow**
+
+![WSO2 Integrator onDeliverSm flow](docs/images/function-view.png)
+
 ## The scripted enquiry stream
 
 The mock SMSC rotates through these, one every 3 seconds, so every code path in the
