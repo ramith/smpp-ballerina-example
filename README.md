@@ -1,6 +1,6 @@
-# SMS balance enquiry with `ramith/smpp`
+# SMS balance enquiry with `smpp` protocol
 
-An end-to-end example of the [`ramith/smpp`](https://central.ballerina.io/ramith/smpp/1.1.1)
+An end-to-end example of the [`smpp`](https://central.ballerina.io/ramith/smpp/1.1.1)
 Ballerina connector: a **self-service short code** for a Namibian mobile operator.
 
 ## The scenario
