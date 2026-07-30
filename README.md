@@ -308,5 +308,5 @@ Three things that matter in practice, all visible in
   whether re-sending could duplicate the SMS, and `LINK_ABANDONED` means this listener
   will not recover at all.
 
-This needs `ramith/smpp` **1.1.0 or newer**; before that the connector was receive-only
+This needs `ramith/smpp` **1.1.1 or newer**; before that the connector was receive-only
 and the reply had to go out through a separate gateway.
