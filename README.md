@@ -3,54 +3,21 @@
 An end-to-end example of the [`ramith/smpp`](https://central.ballerina.io/ramith/smpp/1.1.1)
 Ballerina connector: a **self-service short code** for a Namibian mobile operator.
 
-## The business scenario
+## The scenario
 
-**The operator:** a mobile network in Namibia with a largely **prepaid** subscriber base
-— the norm across much of Africa, where most customers top up small amounts often rather
-than pay a monthly bill. Those customers need to check their airtime constantly, because
-running out mid-call is a real and frequent event.
+A Namibian mobile operator runs a **self-service short code** for its prepaid
+subscribers. Someone texts `BAL` to **1200** and gets their airtime, data and SMS
+balances back within seconds. `BALANCE` and `SALDO` (Afrikaans) work too.
 
-**The problem with the obvious answers.** An app is out: it needs a smartphone, a data
-bundle, and a download — and a subscriber checking whether they have any credit left
-very often has no data to spend finding out. A call to the contact centre works, but a
-balance enquiry is the single highest-volume reason people call, and each one costs the
-operator an agent's time for a question a machine can answer in a second.
-
-**The answer is SMS**, and specifically a **short code** — a memorable 4-digit number
-like `1200` instead of a full MSISDN. SMS works on every handset ever sold, needs no
-data, and costs the operator a fraction of a cent. The subscriber texts `BAL` to `1200`
-and gets their balance back seconds later. In Namibia the reply also has to speak both
-working languages, so `SALDO` (Afrikaans) is accepted alongside `BAL` and `BALANCE`.
-
-**Why this needs SMPP, not an SMS API.** A business sending occasional notifications
-buys them from an aggregator over HTTP. An operator running its own short code sits on
-the other side of that trade: it connects **directly to its own SMSC** (Short Message
-Service Centre — the network element that stores and forwards every SMS) using **SMPP**,
-the protocol carriers actually speak. The service authenticates as an **ESME** (External
-Short Messaging Entity), holds a long-lived TCP session, and messages flow in both
-directions over it. That is what this example is: the ESME side of a carrier-grade
-short code.
-
-**What the money and the risk look like.** Three details in the code exist because of
-business realities rather than protocol ones:
-
-| Business reality | How the code reflects it |
-|---|---|
-| The operator pays per SMS part; a reply over 160 characters is billed as two | Replies are composed to fit one part, and an over-length reply is flagged loudly |
-| A subscriber must never be told the wrong balance, and must never be charged twice for one answer | A billing outage NACKs the enquiry so the SMSC redelivers it later, rather than replying with a guess; and the reply path is written so a retry can't silently duplicate a message |
-| Short codes are shared between campaigns — marketing, competitions, support all use `1200` | An unrecognised keyword is ignored quietly, not treated as an error |
-
-**The actors, in one line each:** the *subscriber* texts a keyword; the *SMSC* is the
-carrier's message switch; this *Ballerina short code* is the business logic; the
-*billing system* owns the actual balances and is reached over a plain REST API, because
-that is what those systems expose internally.
+This Ballerina service is the operator's side of that. It connects to the operator's own
+**SMSC** — the network element that carries every SMS — as an **ESME** over SMPP,
+receives each enquiry, looks the subscriber up in the **billing system** over REST, and
+texts the answer back on the same connection.
 
 ## How it works
 
-A subscriber texts `BAL` to short code **1200**. The Ballerina service binds to the
-operator's SMSC over SMPP v3.4, receives the message, calls the operator's **billing
-REST API**, and sends the answer straight back to the handset — over the same SMPP
-session, with no gateway and no second connection:
+The reply goes back over the same SMPP session the enquiry arrived on — no gateway, no
+second connection:
 
 ```
                           (1) deliver_sm                    (2) POST /billing/balance
