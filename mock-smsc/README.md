@@ -32,12 +32,25 @@ Subscribers text short code **1200**. Prefixes follow the Namibian numbering pla
 | MO `saldo` | `+264814567890` | Afrikaans keyword in lower case — exercises keyword normalisation. |
 | MO `BAL` | `+264855551234` | Has no billing account, so the example's REST call gets a 404. |
 | MO `HELP` | `+264811234567` | A keyword the short code does not own — never reaches the REST API. |
-| Delivery receipt | `1200` | A well-formed SMPP v3.4 Appendix-B receipt (`stat:DELIVRD`) for a reply sent earlier, so `sms.receipt` arrives populated. |
+
+Delivery receipts are not in this rotation. They are pushed in response to the replies
+the example actually submits (see **The send side** below), so a receipt always belongs
+to a real message rather than being scripted theatre.
 
 To change what the SMSC pushes, edit the `STREAM` array in
 [src/main/java/MockSmsc.java](src/main/java/MockSmsc.java).
 
-## Note
+## The send side
 
-`submit_sm` and friends are answered by a no-op listener: `ramith/smpp` is a receive-only
-trigger, so nothing in the example ever submits to this SMSC.
+Since `ramith/smpp` 1.1.x the example replies over the same session, so this mock plays
+the carrier's send side too. Each `submit_sm` is accepted, allocated a message id
+(counting up from `1000`, as a real SMSC allocates them), and answered with that id on
+the `submit_sm_resp`. When the reply asked for a delivery receipt, the mock then pushes
+one back carrying the **same id** in the `receipted_message_id` TLV — the field the
+example correlates on.
+
+Worth knowing if you adapt this: returning `null` from `onAcceptSubmitSm` is not a
+harmless no-op. jsmpp dereferences the result when writing the response, so the submit
+would never be answered and the client would hang until its transaction timeout. The
+other operations (`submit_multi`, `query_sm`, …) still return `null` because nothing in
+the example calls them.
