@@ -90,12 +90,9 @@ bal dist use  2201.13.4
 ### Step 3 — Get this example
 
 ```bash
-git clone -b add-balance-enquiry-example \
-    https://github.com/ramith/smpp-ballerina-example.git
+git clone https://github.com/ramith/smpp-ballerina-example.git
 cd smpp-ballerina-example
 ```
-
-(The example currently lives on that branch rather than on `main`.)
 
 ### Step 4 — Run it
 
